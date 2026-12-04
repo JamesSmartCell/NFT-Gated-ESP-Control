@@ -28,13 +28,19 @@
  * (re-provision / confirm).
  *
  * --- Offline reset: triple power-cycle (app + setup must match) ---
- * On every boot the counter is incremented. If it reaches
- * PORTAL_BOOT_TRIPLE_THRESHOLD (3) before being cleared, setup (or the app)
- * forces the portal path and sets stay_portal = 1 so the device remains in
- * the portal until the user confirms Done.
+ * On every boot the counter is incremented ONLY for ESP_RST_POWERON /
+ * ESP_RST_EXT. Software, panic, task-WDT, and brownout resets do NOT increment
+ * (so TcpBridge / OTA / app ESP.restart() paths cannot trip offline reset).
+ * If it reaches PORTAL_BOOT_TRIPLE_THRESHOLD (3) before being cleared, setup
+ * (or the app) forces the portal path and sets stay_portal = 1.
  * After PORTAL_BOOT_STABLE_MS (10000 ms) of continuous uptime the counter is
  * cleared to 0. A router outage / Wi-Fi down MUST NOT open the AP; only this
  * counter or stay_portal does.
+ *
+ * Note: a true wall-clock "3 cycles within 60s" window is not available across
+ * power-on resets without a battery-backed RTC (RTC memory is lost on POWERON).
+ * Flicker false-positives are mitigated by the reset-reason filter above and by
+ * the app's portal idle-timeout + saved-Wi-Fi escape (PORTAL_OFFLINE_TIMEOUT_MS).
  */
 
 #define PORTAL_BOOT_NVS_NAMESPACE   "web3e_boot"
