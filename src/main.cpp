@@ -73,6 +73,12 @@
 #define OTA_CHECK_INTERVAL_MS (24UL * 60 * 60 * 1000)  // 24 hours
 #define OTA_RATE_LIMIT_MS 60000  // 60 seconds
 
+// ===== OFFLINE PORTAL TIMEOUT =====
+// When stay_portal was set by triple power-cycle (not revoke), exit the captive
+// portal after this idle period if a saved WifiStore network can obtain an IP.
+// Revoke keeps stay_portal until the user presses Done (timeoutMs = 0).
+#define PORTAL_OFFLINE_TIMEOUT_MS (5UL * 60UL * 1000UL)
+
 // ===== API ROUTES =====
 enum APIRoutes
 {
@@ -142,6 +148,8 @@ void armMainLoopWatchdog();
 bool validateAndQueueRevoke(APIReturn* apiReturn);
 bool installSetupFirmwareFromNotice();
 void runOfflinePortalAndReboot();
+bool tryConnectSavedWifiStore();
+bool clearStayPortalFlag();
 static string normalizeAddress(const string& addr);
 static bool parseRevokeMessage(const string& message, string& project, string& device,
                                string& sha256, string& nonce);
@@ -269,6 +277,8 @@ int compareSemver(int major1, int minor1, int patch1, int major2, int minor2, in
 bool checkForUpdate()
 {
   Serial.println("[OTA] Checking for firmware updates...");
+  // Metadata/download failures must never restart the device — log and continue.
+  esp_task_wdt_reset();
   
   WiFiClientSecure client;
   client.setInsecure();
@@ -283,12 +293,13 @@ bool checkForUpdate()
     return false;
   }
   
-  http.setTimeout(10000);
+  http.setTimeout(10000);  // shorter than main-loop task WDT (30s)
   int httpCode = http.GET();
+  esp_task_wdt_reset();
   
   if (httpCode != HTTP_CODE_OK)
   {
-    Serial.printf("[OTA] HTTP error: %d\n", httpCode);
+    Serial.printf("[OTA] HTTP error: %d (continuing without update)\n", httpCode);
     http.end();
     return false;
   }
@@ -390,8 +401,9 @@ void performOTA(const char* firmwareUrl, const char* expectedSha256, size_t expe
 {
   Serial.println("[OTA] Starting firmware download...");
   
-  // Note: Startup watchdog should be disarmed by this point (after successful connection)
-  // OTA will complete within reasonable time or fail and restart
+  // Failed OTA must never reboot — log and return so the app keeps running.
+  // Feed the task WDT during long transfers (timeouts are shorter than a hang).
+  esp_task_wdt_reset();
   
   WiFiClientSecure client;
   client.setInsecure();
@@ -405,6 +417,7 @@ void performOTA(const char* firmwareUrl, const char* expectedSha256, size_t expe
   
   http.setTimeout(60000);  // 1 minute for download
   int httpCode = http.GET();
+  esp_task_wdt_reset();
   
   if (httpCode != HTTP_CODE_OK)
   {
@@ -479,11 +492,13 @@ void performOTA(const char* firmwareUrl, const char* expectedSha256, size_t expe
         if (bytesRead % 10240 == 0)
         {
           Serial.printf("[OTA] Progress: %zu / %zu bytes\n", bytesRead, contentLength);
+          esp_task_wdt_reset();
         }
       }
     }
     else
     {
+      esp_task_wdt_reset();
       delay(10);
     }
   }
@@ -1155,6 +1170,83 @@ void armMainLoopWatchdog()
     Serial.println("[WDT] Main loop task watchdog armed (30s)");
 }
 
+bool clearStayPortalFlag()
+{
+  // Same NVS contract as PortalBoot / Web3EWifiPortal (namespace web3e_boot).
+  // Web3EWifiPortal does not expose clearStayInPortal(); Done clears it inside the portal.
+  Preferences prefs;
+  if (!prefs.begin("web3e_boot", false))
+  {
+    Serial.println("[Portal] ERROR: NVS begin failed while clearing stay_portal");
+    return false;
+  }
+  size_t written = prefs.putUChar("stay_portal", 0);
+  uint8_t readBack = prefs.getUChar("stay_portal", 0xFF);
+  prefs.end();
+  if (readBack != 0)
+  {
+    Serial.printf("[Portal] ERROR: stay_portal clear failed (written=%u read=%u)\n",
+                  (unsigned)written, (unsigned)readBack);
+    return false;
+  }
+  Serial.println("[Portal] stay_portal cleared (idle timeout + saved Wi-Fi OK)");
+  return true;
+}
+
+bool tryConnectSavedWifiStore()
+{
+  // Probe WifiStore networks only (never secrets.h fallback here — portal path
+  // must not invent credentials). Verify STA obtains an IP.
+  WifiStore store;
+  if (!store.begin())
+  {
+    Serial.println("[Portal] WifiStore begin failed during timeout probe");
+    return false;
+  }
+  if (!store.isValid())
+  {
+    Serial.println("[Portal] WifiStore empty/invalid — cannot leave portal on timeout");
+    return false;
+  }
+
+  WifiCredential creds[MAX_WIFI_NETWORKS];
+  int count = store.readNetworks(creds, MAX_WIFI_NETWORKS);
+  if (count <= 0)
+  {
+    Serial.println("[Portal] No saved networks — staying in portal");
+    return false;
+  }
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, false);
+  delay(100);
+
+  const uint32_t perNetworkMs = 15000;
+  for (int i = 0; i < count; i++)
+  {
+    Serial.printf("[Portal] Timeout probe: trying SSID '%s'\n", creds[i].ssid);
+    WiFi.begin(creds[i].ssid, creds[i].password);
+    unsigned long start = millis();
+    while (millis() - start < perNetworkMs)
+    {
+      if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0))
+      {
+        Serial.printf("[Portal] Saved Wi-Fi OK: %s IP=%s\n",
+                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+        return true;
+      }
+      delay(200);
+    }
+    WiFi.disconnect(true, false);
+    delay(100);
+  }
+
+  Serial.println("[Portal] No saved network obtained an IP");
+  WiFi.mode(WIFI_OFF);
+  return false;
+}
+
 void runOfflinePortalAndReboot()
 {
   Serial.println("[Portal] Offline reset / stay_portal — opening Web3E captive portal");
@@ -1166,12 +1258,52 @@ void runOfflinePortalAndReboot()
   if (!keyID)
     keyID = new KeyID(web3);
 
-  // Pass device address to portal (Web3E PR #51)
   string deviceAddr = keyID->getAddress();
-  bool saved = wifiPortal.run(0, deviceAddr.c_str());
-  Serial.printf("[Portal] Exiting portal (saved=%d) — rebooting to normal operation\n", saved ? 1 : 0);
-  delay(500);
-  ESP.restart();
+  PortalReason reason = wifiPortal.getPortalReason();
+
+  // Revoke must keep stay_portal until Done — no idle timeout escape.
+  // Power-cycle / lost-WiFi may time out if saved Wi-Fi still works.
+  const bool allowIdleTimeout =
+      (reason == PORTAL_REASON_POWER_CYCLE || reason == PORTAL_REASON_LOST_WIFI ||
+       reason == PORTAL_REASON_NONE);
+
+  for (;;)
+  {
+    uint32_t timeoutMs = allowIdleTimeout ? PORTAL_OFFLINE_TIMEOUT_MS : 0;
+    if (timeoutMs > 0)
+      Serial.printf("[Portal] Idle timeout armed: %lu ms (no AP clients)\n",
+                    (unsigned long)timeoutMs);
+    else
+      Serial.println("[Portal] No idle timeout (revoke / wait for Done)");
+
+    bool saved = wifiPortal.run(timeoutMs, deviceAddr.c_str());
+
+    // Done clears stay_portal inside CaptivePortal; timeout leaves it set.
+    if (saved || !wifiPortal.shouldOpenPortal())
+    {
+      Serial.printf("[Portal] Exiting portal (saved=%d) — rebooting to normal operation\n",
+                    saved ? 1 : 0);
+      delay(500);
+      ESP.restart();
+    }
+
+    // Timed out with stay_portal still set — try saved WifiStore network(s).
+    Serial.println("[Portal] Portal idle timeout — probing saved Wi-Fi");
+    if (tryConnectSavedWifiStore())
+    {
+      if (clearStayPortalFlag())
+      {
+        Serial.println("[Portal] Restarting into normal operation with saved Wi-Fi");
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        delay(500);
+        ESP.restart();
+      }
+    }
+
+    Serial.println("[Portal] Saved Wi-Fi unavailable — re-opening portal for another idle window");
+    delay(500);
+  }
 }
 
 
@@ -1264,7 +1396,9 @@ void setup()
     savedWifiNetworks[4].password = nullptr;
   }
 
-  // Arm startup watchdog BEFORE Wi-Fi connect (covers Wi-Fi + TCP as in 1.2.8)
+  // Arm startup watchdog BEFORE Wi-Fi connect (covers hung Wi-Fi join).
+  // Once STA has an IP, disarm it — bridge/server outages must not reboot every 30s
+  // (patched Web3E also refuses to restart from this timer while WiFi is up).
   TcpBridge::armStartupWatchdog();
 
   // Simple liveness: setupWifi() already reboots on failure
@@ -1279,6 +1413,11 @@ void setup()
 
   Serial.printf("[WiFi] Connected to: %s\n", WiFi.SSID().c_str());
   Serial.printf("[WiFi] IP Address: %s\n", WiFi.localIP().toString().c_str());
+
+  // Wi-Fi is up — bridge retries use backoff (patched TcpBridge); do not let the
+  // 30s startup watchdog reboot us while waiting on scriptproxy.
+  TcpBridge::disarmStartupWatchdog();
+  Serial.println("[WDT] Startup watchdog disarmed after Wi-Fi connect");
   
   // Mark validated for reconnect tracking (optional; wifiConnection.maintain() handles reconnects)
   wifiConnection.markValidated();
