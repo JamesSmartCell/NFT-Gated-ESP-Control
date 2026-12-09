@@ -56,10 +56,16 @@ std::string ECRecoverFromHashP256(const std::string* signature, const uint8_t* d
 std::string ECRecoverFromHashP256WithRecid(uint8_t* sigBytes, const uint8_t* digest, int recid);
 
 /**
- * Recover from WebAuthn format: digest is passed directly (SHA256 of authenticatorData||SHA256(clientDataJSON)).
- * digestHex is 64 hex chars (32 bytes).
+ * WebAuthn (SmartLayerWallet passkeys): rebuild clientDataJSON from cdPre +
+ * base64url(personal_sign hash of the device's own challenge) + cdPost, check
+ * rpIdHash / UP+UV / type, then recover across recids 0-3. The challenge and
+ * digest are never taken from the client. Empty result = rejected.
  */
-std::vector<std::string> ECRecoverFromDigestP256AllRecids(const std::string* signature, const std::string* digestHex);
+std::vector<std::string> ECRecoverWebAuthnP256AllRecids(const std::string* signature,
+                                                         const std::string* authDataHex,
+                                                         const std::string* cdPre,
+                                                         const std::string* cdPost,
+                                                         const std::string* challenge);
 
 /**
  * Try all recids 0-3; return all successfully recovered addresses.
