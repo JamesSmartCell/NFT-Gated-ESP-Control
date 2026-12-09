@@ -419,7 +419,9 @@ The device exposes the following API routes via SmartLayerProxy/TcpBridge:
 **Signature Parameters**:
 - `sig`: Hex-encoded signature (130 chars: r + s + recid)
 - `hashType`: (P-256 only) `"keccak"`, `"sha256"`, or `"webauthn"`
-- `digest`: (P-256 webauthn only) Pre-computed hash digest
+- `authData`, `cdPre`, `cdPost`: (P-256 `webauthn` only) hex authenticatorData and the clientDataJSON
+  split around the challenge value. The device inserts its **own** challenge and recomputes the digest;
+  the challenge and a digest are never sent (1.2.14+; the old `digest` param is ignored).
 
 For P-256 passkey integration details, see [P256_PASSKEY_INTEGRATION.md](./P256_PASSKEY_INTEGRATION.md).
 

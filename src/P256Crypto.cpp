@@ -3,6 +3,9 @@
  */
 
 #include "P256Crypto.h"
+#include "WebAuthnBinding.h"
+#include <Arduino.h>
+#include <ctype.h>
 #include "Util.h"
 #include "Web3.h"
 #include "Crypto.h"
@@ -120,36 +123,67 @@ std::vector<std::string> ECRecoverFromPersonalMessageP256AllRecids(const std::st
     return addresses;
 }
 
+#ifndef GARAGE_WEBAUTHN_RP_ID
+#define GARAGE_WEBAUTHN_RP_ID "percolate.one" // SmartLayerWallet's RP ID on *.percolate.one
+#endif
+
+static bool hexToBytesStrict(const std::string* hex, uint8_t* out, size_t maxLen, size_t* outLen)
+{
+    const char* s = hex->c_str();
+    size_t n = hex->length();
+    if (n >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { s += 2; n -= 2; }
+    if (n == 0 || (n & 1) || n / 2 > maxLen) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    Util::ConvertHexToBytes(out, s, (int)(n / 2));
+    *outLen = n / 2;
+    return true;
+}
+
 /**
- * WebAuthn: digest is SHA256(authenticatorData || SHA256(clientDataJSON)).
- * digestHex is 64 hex chars (32 bytes). Wallet passes it directly.
+ * WebAuthn: rebuild what the passkey signed from the device's OWN challenge
+ * (see WebAuthnBinding.h). The client sends sig, authData (hex), cdPre, cdPost;
+ * never the challenge or a digest.
  */
-std::vector<std::string> ECRecoverFromDigestP256AllRecids(const std::string* signature, const std::string* digestHex)
+std::vector<std::string> ECRecoverWebAuthnP256AllRecids(const std::string* signature,
+                                                         const std::string* authDataHex,
+                                                         const std::string* cdPre,
+                                                         const std::string* cdPost,
+                                                         const std::string* challenge)
 {
     std::vector<std::string> addresses;
     const size_t sigLen = 65;
     const size_t sigHexLen = 130;
-    const size_t digestHexLen = 64;
 
-    if (signature->length() < sigHexLen || digestHex->length() < digestHexLen) {
+    if (signature->length() < sigHexLen || challenge->empty()) {
         return addresses;
     }
-
     const char* sigStr = signature->c_str();
     if (sigStr[0] == '0' && (sigStr[1] == 'x' || sigStr[1] == 'X')) {
         sigStr += 2;
     }
-
-    const char* digStr = digestHex->c_str();
-    if (digStr[0] == '0' && (digStr[1] == 'x' || digStr[1] == 'X')) {
-        digStr += 2;
-    }
-
     uint8_t sigBytes[sigLen];
     Util::ConvertHexToBytes(sigBytes, sigStr, sigLen);
 
+    uint8_t authData[WAB_MAX_AUTH_DATA];
+    size_t authDataLen = 0;
+    if (!hexToBytesStrict(authDataHex, authData, sizeof(authData), &authDataLen)) {
+        Serial.println("[P256] webauthn: bad authData hex");
+        return addresses;
+    }
+
+    static const char* const rpIds[] = { GARAGE_WEBAUTHN_RP_ID };
     uint8_t digest[32];
-    Util::ConvertHexToBytes(digest, digStr, 32);
+    wab_result r = wab_digest(authData, authDataLen,
+                              cdPre->c_str(), cdPre->length(),
+                              cdPost->c_str(), cdPost->length(),
+                              challenge->c_str(), challenge->length(),
+                              rpIds, sizeof(rpIds) / sizeof(rpIds[0]), digest);
+    if (r != WAB_OK) {
+        Serial.printf("[P256] webauthn rejected: %s\n", wab_result_name(r));
+        return addresses;
+    }
 
     for (int recid = 0; recid <= 3; recid++) {
         std::string addr = ECRecoverFromHashP256WithRecid(sigBytes, digest, recid);

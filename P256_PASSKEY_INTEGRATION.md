@@ -22,7 +22,29 @@ This matches **Tempo**, **webauthn-p256**, and similar P256-to-address schemes.
 | Param | Required | Description |
 |-------|----------|-------------|
 | `sig` | Yes | Hex string: r (64 chars) + s (64 chars) + recid (2 chars) = 130 chars. May include `0x` prefix. |
-| `hashType` | No | `"keccak"` (default) or `"sha256"`. See below. |
+| `hashType` | No | `"keccak"` (default), `"sha256"` or `"webauthn"`. See below. |
+| `authData` | webauthn | Hex authenticatorData from the assertion (37+ bytes). |
+| `cdPre` | webauthn | clientDataJSON up to and including `"challenge":"` (raw text, URL-encoded in the query). |
+| `cdPost` | webauthn | clientDataJSON from the closing `"` after the challenge to the end. |
+
+### 3. WebAuthn (SmartLayerWallet passkeys) — 1.2.14+
+
+The client never sends the challenge or a digest. The device rebuilds what the passkey signed from its own `currentChallenge`:
+
+```
+challengeB64   = base64url(keccak256("\x19Ethereum Signed Message:\n" + len(challenge) + challenge))   // 43 chars
+clientDataJSON = cdPre + challengeB64 + cdPost        // must contain "type":"webauthn.get", one "challenge" key
+digest         = sha256(authData || sha256(clientDataJSON))
+```
+
+It also requires `authData[0..32] == sha256("percolate.one")` (override with `-DGARAGE_WEBAUTHN_RP_ID=...`) and the UP+UV flags,
+then recovers recids 0-3 and runs the NFT/admin check. `challengeB64` is exactly what SmartLayerWallet passes to
+`navigator.credentials.get()` (`webauthn-p256` `sign({ hash: hashMessage(challenge) })`). A captured signature only matches
+the challenge it was made for, and the device makes a new challenge after every attempt.
+
+Wire size: each value is length-prefixed with one byte by SmartLayerProxy (max 255) and the device reads one 512-byte packet,
+so `cdPre`/`cdPost` are sent as raw text, not base64. A typical request is ~330 bytes on the wire, ~480 with Chrome's random
+`other_keys_can_be_added_here` member.
 
 ## Message Hash Formats
 

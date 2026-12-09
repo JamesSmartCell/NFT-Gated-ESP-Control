@@ -46,7 +46,7 @@
 // ===== FIRMWARE VERSION =====
 // Format: <PROJECT_ID>@<semver>+<shorthash>
 // Example: garagedoor@1.2.0+ab12cd3
-#define FIRMWARE_SEMVER "1.2.11"
+#define FIRMWARE_SEMVER "1.2.14"
 
 // GIT_SHORT_HASH is injected by git_version.py at build time
 #ifndef GIT_SHORT_HASH
@@ -203,6 +203,33 @@ bool QueryBalance(const char* contractAddr, std::string* userAddress)
   }
 
   return hasToken;
+}
+
+/**
+ * Addresses that may have signed the CURRENT challenge (P-256).
+ * - hashType=webauthn: sig + authData + cdPre + cdPost; the device rebuilds
+ *   clientDataJSON with its own challenge (a client-supplied digest is never used).
+ * - hashType=sha256: sig over SHA256(challenge).
+ * - default (keccak): sig over personal_sign(challenge).
+ */
+static std::vector<std::string> recoverP256Addresses(APIReturn* apiReturn)
+{
+  std::map<std::string, std::string>& p = apiReturn->params;
+  const std::string hashType = p.count("hashType") ? p["hashType"] : "keccak";
+  std::vector<std::string> addresses;
+  if (hashType == "webauthn") {
+    if (p.count("authData") && p.count("cdPre") && p.count("cdPost")) {
+      addresses = ECRecoverWebAuthnP256AllRecids(&p["sig"], &p["authData"], &p["cdPre"], &p["cdPost"], &currentChallenge);
+    } else {
+      Serial.println("[P256] webauthn needs authData, cdPre and cdPost");
+    }
+  } else if (hashType == "sha256") {
+    std::string address = ECRecoverFromMessageP256_SHA256(&p["sig"], &currentChallenge);
+    if (!address.empty()) addresses.push_back(address);
+  } else {
+    addresses = ECRecoverFromPersonalMessageP256AllRecids(&p["sig"], &currentChallenge);
+  }
+  return addresses;
 }
 
 // ===== OTA UPDATE FUNCTIONS =====
@@ -831,16 +858,7 @@ std::string handleTCPAPI(APIReturn* apiReturn)
   {
     Serial.print("P256 Sig: ");
     Serial.println(apiReturn->params["sig"].c_str());
-    std::string hashType = apiReturn->params.count("hashType") ? apiReturn->params["hashType"] : "keccak";
-    std::vector<std::string> addresses;
-    if (hashType == "webauthn" && apiReturn->params.count("digest")) {
-      addresses = ECRecoverFromDigestP256AllRecids(&apiReturn->params["sig"], &apiReturn->params["digest"]);
-    } else if (hashType == "sha256") {
-      address = ECRecoverFromMessageP256_SHA256(&apiReturn->params["sig"], &currentChallenge);
-      if (!address.empty()) addresses.push_back(address);
-    } else {
-      addresses = ECRecoverFromPersonalMessageP256AllRecids(&apiReturn->params["sig"], &currentChallenge);
-    }
+    std::vector<std::string> addresses = recoverP256Addresses(apiReturn);
     boolean hasToken = false;
     for (size_t i = 0; i < addresses.size(); i++) {
       address = addresses[i];
@@ -870,16 +888,7 @@ std::string handleTCPAPI(APIReturn* apiReturn)
   {
     Serial.print("P256 Sig: ");
     Serial.println(apiReturn->params["sig"].c_str());
-    std::string hashType = apiReturn->params.count("hashType") ? apiReturn->params["hashType"] : "keccak";
-    std::vector<std::string> addresses;
-    if (hashType == "webauthn" && apiReturn->params.count("digest")) {
-      addresses = ECRecoverFromDigestP256AllRecids(&apiReturn->params["sig"], &apiReturn->params["digest"]);
-    } else if (hashType == "sha256") {
-      address = ECRecoverFromMessageP256_SHA256(&apiReturn->params["sig"], &currentChallenge);
-      if (!address.empty()) addresses.push_back(address);
-    } else {
-      addresses = ECRecoverFromPersonalMessageP256AllRecids(&apiReturn->params["sig"], &currentChallenge);
-    }
+    std::vector<std::string> addresses = recoverP256Addresses(apiReturn);
     boolean hasToken = false;
     for (size_t i = 0; i < addresses.size(); i++) {
       address = addresses[i];
