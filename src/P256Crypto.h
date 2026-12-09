@@ -65,13 +65,16 @@ std::vector<std::string> ECRecoverWebAuthnP256AllRecids(const std::string* signa
                                                          const std::string* authDataHex,
                                                          const std::string* cdPre,
                                                          const std::string* cdPost,
-                                                         const std::string* challenge);
+                                                         const std::string* challenge,
+                                                         int onlyRecid = -1);
 
 /**
- * Try all recids 0-3; return all successfully recovered addresses.
- * Caller checks each for NFT balance.
+ * Try all recids 0-3 (or only `onlyRecid` when 0-3, as sent by the caller that
+ * knows it); return all successfully recovered addresses.
+ * Caller checks each for NFT balance. A wrong hint just recovers a different
+ * address, which then fails the balance check: it can never grant access.
  */
-std::vector<std::string> ECRecoverFromPersonalMessageP256AllRecids(const std::string* signature, const std::string* message);
+std::vector<std::string> ECRecoverFromPersonalMessageP256AllRecids(const std::string* signature, const std::string* message, int onlyRecid = -1);
 
 /**
  * Derive Ethereum address from P256 public key (uncompressed 65 bytes: 0x04 || x || y).

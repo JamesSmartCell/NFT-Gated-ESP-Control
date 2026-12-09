@@ -93,7 +93,7 @@ std::string ECRecoverFromHashP256WithRecid(uint8_t* sigBytes, const uint8_t* dig
  * Try all recids 0-3 and return addresses that successfully recover.
  * Wallet sends recid 0 but webauthn-p256 may need 1, 2, or 3.
  */
-std::vector<std::string> ECRecoverFromPersonalMessageP256AllRecids(const std::string* signature, const std::string* message)
+std::vector<std::string> ECRecoverFromPersonalMessageP256AllRecids(const std::string* signature, const std::string* message, int onlyRecid)
 {
     std::vector<std::string> addresses;
     const size_t sigLen = 65;
@@ -114,7 +114,8 @@ std::vector<std::string> ECRecoverFromPersonalMessageP256AllRecids(const std::st
     uint8_t digest[32];
     P256PersonalMessageDigest(message, digest);
 
-    for (int recid = 0; recid <= 3; recid++) {
+    for (int recid = (onlyRecid >= 0 && onlyRecid <= 3) ? onlyRecid : 0;
+         recid <= ((onlyRecid >= 0 && onlyRecid <= 3) ? onlyRecid : 3); recid++) {
         std::string addr = ECRecoverFromHashP256WithRecid(sigBytes, digest, recid);
         if (!addr.empty()) {
             addresses.push_back(addr);
@@ -150,7 +151,8 @@ std::vector<std::string> ECRecoverWebAuthnP256AllRecids(const std::string* signa
                                                          const std::string* authDataHex,
                                                          const std::string* cdPre,
                                                          const std::string* cdPost,
-                                                         const std::string* challenge)
+                                                         const std::string* challenge,
+                                                         int onlyRecid)
 {
     std::vector<std::string> addresses;
     const size_t sigLen = 65;
@@ -185,7 +187,8 @@ std::vector<std::string> ECRecoverWebAuthnP256AllRecids(const std::string* signa
         return addresses;
     }
 
-    for (int recid = 0; recid <= 3; recid++) {
+    for (int recid = (onlyRecid >= 0 && onlyRecid <= 3) ? onlyRecid : 0;
+         recid <= ((onlyRecid >= 0 && onlyRecid <= 3) ? onlyRecid : 3); recid++) {
         std::string addr = ECRecoverFromHashP256WithRecid(sigBytes, digest, recid);
         if (!addr.empty()) {
             addresses.push_back(addr);

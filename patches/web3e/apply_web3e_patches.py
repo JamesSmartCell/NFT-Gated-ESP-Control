@@ -322,12 +322,82 @@ void TcpBridge::connectionCheck()
     _replace_once(path, old_confirm, new_confirm, "reset-backoff-on-login")
 
 
+def patch_web3_rpc_refresh_backoff(root: Path) -> None:
+    """Back off failed RPC-pair refreshes (universal-node down).
+
+    Stock Web3E retries the refresh on EVERY call while the cached pair is
+    older than 7 days: once from loop() each iteration and again at the start
+    of each eth_call. With uninode.percolate.one returning 502 each attempt
+    costs ~1.2 s, so loop() stalled 1.2 s per iteration (every API request
+    waited for it) and every NFT balance query paid it again.
+    """
+    path = root / "src" / "Web3.cpp"
+    old = "bool Web3::maintainCachedRpcPair() {\n"
+    new = """// GARAGEDOOR_PATCH rpc-refresh-backoff: after a failed refresh, wait 1 min,
+// doubling to 15 min, before asking universal-node again (reset on success).
+static bool s_rpcRefreshHaveRetry = false;
+static uint32_t s_rpcRefreshRetryAtMs = 0;
+static uint32_t s_rpcRefreshBackoffMs = 60UL * 1000UL;
+
+bool Web3::maintainCachedRpcPair() {
+"""
+    _replace_once(path, old, new, "rpc-refresh-backoff-statics")
+
+    old = """    bool needs = cacheNeedsRefresh(nowUnix);
+    if (!dueCheck && !needs) {
+        return cachedRpcCount > 0;
+    }
+"""
+    new = """    bool needs = cacheNeedsRefresh(nowUnix);
+    if (!dueCheck && !needs) {
+        return cachedRpcCount > 0;
+    }
+    // GARAGEDOOR_PATCH rpc-refresh-backoff-gate
+    if (s_rpcRefreshHaveRetry && static_cast<int32_t>(nowMs - s_rpcRefreshRetryAtMs) < 0) {
+        return cachedRpcCount > 0;
+    }
+"""
+    _replace_once(path, old, new, "rpc-refresh-backoff-gate")
+
+    old = """    if (!refreshRpcPairFromUninode(withWorkingFeedback)) {
+        // Keep using whatever was cached
+"""
+    new = """    if (!refreshRpcPairFromUninode(withWorkingFeedback)) {
+        // GARAGEDOOR_PATCH rpc-refresh-backoff-fail
+        s_rpcRefreshHaveRetry = true;
+        s_rpcRefreshRetryAtMs = millis() + s_rpcRefreshBackoffMs;
+        s_rpcRefreshBackoffMs = s_rpcRefreshBackoffMs >= 15UL * 60UL * 1000UL
+                                    ? 15UL * 60UL * 1000UL
+                                    : s_rpcRefreshBackoffMs * 2;
+        // Keep using whatever was cached
+"""
+    _replace_once(path, old, new, "rpc-refresh-backoff-fail")
+
+    old = """        return false;
+    }
+    return cachedRpcCount > 0;
+}
+
+string Web3::Web3ClientVersion() {"""
+    new = """        return false;
+    }
+    // GARAGEDOOR_PATCH rpc-refresh-backoff-ok
+    s_rpcRefreshHaveRetry = false;
+    s_rpcRefreshBackoffMs = 60UL * 1000UL;
+    return cachedRpcCount > 0;
+}
+
+string Web3::Web3ClientVersion() {"""
+    _replace_once(path, old, new, "rpc-refresh-backoff-ok")
+
+
 def main():
     root = _ensure_web3e_installed()
     print(f"[patch_web3e] Web3E root: {root}")
     patch_captive_portal(root)
     patch_tcp_bridge_h(root)
     patch_tcp_bridge_cpp(root)
+    patch_web3_rpc_refresh_backoff(root)
     print("[patch_web3e] done")
 
 

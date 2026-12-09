@@ -15,6 +15,8 @@
 #include <KeyID.h>
 #include <UniversalNode.h>
 #include <WiFi.h>
+#include "esp_wifi.h"
+#include "esp_timer.h"
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <Update.h>
@@ -46,7 +48,7 @@
 // ===== FIRMWARE VERSION =====
 // Format: <PROJECT_ID>@<semver>+<shorthash>
 // Example: garagedoor@1.2.0+ab12cd3
-#define FIRMWARE_SEMVER "1.2.14"
+#define FIRMWARE_SEMVER "1.2.16"
 
 // GIT_SHORT_HASH is injected by git_version.py at build time
 #ifndef GIT_SHORT_HASH
@@ -168,6 +170,10 @@ bool equalsIgnoreCase(const string& a, const string& b)
 
 bool checkAdmin(std::string* userAddress)
 {
+#ifdef TEST_EXTRA_ADMIN
+  // TEST BUILDS ONLY (COM18 bench): one extra admin address from -DTEST_EXTRA_ADMIN="0x..."
+  if (equalsIgnoreCase(*userAddress, TEST_EXTRA_ADMIN)) return true;
+#endif
   for (int i = 0; i < adminAddrsSz; i++)
   {
     if (equalsIgnoreCase(*userAddress, adminAddrs[i]))
@@ -217,9 +223,15 @@ static std::vector<std::string> recoverP256Addresses(APIReturn* apiReturn)
   std::map<std::string, std::string>& p = apiReturn->params;
   const std::string hashType = p.count("hashType") ? p["hashType"] : "keccak";
   std::vector<std::string> addresses;
+  // Optional hint from a caller that knows the signer's key: recover only that
+  // recid (1 recovery + 1 RPC instead of up to 4). Never needed for security.
+  int onlyRecid = -1;
+  if (p.count("recid") && p["recid"].length() == 1 && p["recid"][0] >= '0' && p["recid"][0] <= '3') {
+    onlyRecid = p["recid"][0] - '0';
+  }
   if (hashType == "webauthn") {
     if (p.count("authData") && p.count("cdPre") && p.count("cdPost")) {
-      addresses = ECRecoverWebAuthnP256AllRecids(&p["sig"], &p["authData"], &p["cdPre"], &p["cdPost"], &currentChallenge);
+      addresses = ECRecoverWebAuthnP256AllRecids(&p["sig"], &p["authData"], &p["cdPre"], &p["cdPost"], &currentChallenge, onlyRecid);
     } else {
       Serial.println("[P256] webauthn needs authData, cdPre and cdPost");
     }
@@ -227,9 +239,89 @@ static std::vector<std::string> recoverP256Addresses(APIReturn* apiReturn)
     std::string address = ECRecoverFromMessageP256_SHA256(&p["sig"], &currentChallenge);
     if (!address.empty()) addresses.push_back(address);
   } else {
-    addresses = ECRecoverFromPersonalMessageP256AllRecids(&p["sig"], &currentChallenge);
+    addresses = ECRecoverFromPersonalMessageP256AllRecids(&p["sig"], &currentChallenge, onlyRecid);
   }
   return addresses;
+}
+
+
+// ===== P-256 ACCESS CHECK (shared by checkGarageSigP256 / _2) =====
+
+// Positive NFT balances are remembered briefly: a holder who just opened (or
+// opens again) skips the ~3-5 s RPC. Only "has token" is cached, never a
+// failure. A holder who sells the NFT keeps access for at most this long.
+#ifndef GARAGE_BALANCE_CACHE_MS
+#define GARAGE_BALANCE_CACHE_MS (5UL * 60UL * 1000UL)
+#endif
+#define BALANCE_CACHE_SLOTS 4
+struct BalanceCacheEntry { char addr[43]; unsigned long at; bool used; };
+static BalanceCacheEntry s_balanceCache[BALANCE_CACHE_SLOTS];
+static int s_balanceCacheNext = 0;
+
+static bool balanceCacheHit(const std::string& address)
+{
+  for (int i = 0; i < BALANCE_CACHE_SLOTS; i++) {
+    BalanceCacheEntry& e = s_balanceCache[i];
+    if (e.used && (millis() - e.at) < GARAGE_BALANCE_CACHE_MS && equalsIgnoreCase(address, e.addr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void balanceCacheStore(const std::string& address)
+{
+  if (address.length() != 42) return;
+  for (int i = 0; i < BALANCE_CACHE_SLOTS; i++) {
+    if (s_balanceCache[i].used && equalsIgnoreCase(address, s_balanceCache[i].addr)) {
+      s_balanceCache[i].at = millis();
+      return;
+    }
+  }
+  BalanceCacheEntry& e = s_balanceCache[s_balanceCacheNext];
+  s_balanceCacheNext = (s_balanceCacheNext + 1) % BALANCE_CACHE_SLOTS;
+  memcpy(e.addr, address.c_str(), 43);
+  e.at = millis();
+  e.used = true;
+}
+
+/**
+ * Does any recovered address hold the Garage Door NFT (or is an admin)?
+ * Cheapest checks first: admin list and cache (no network), then one RPC per
+ * remaining candidate. The challenge is rotated as soon as the addresses are
+ * recovered (before the slow RPCs), so the signed proof is spent immediately.
+ */
+static bool checkP256Access(APIReturn* apiReturn, unsigned long t0)
+{
+  std::vector<std::string> addresses = recoverP256Addresses(apiReturn);
+  updateChallenge();
+  Serial.printf("[T] +%lu ms recovered %d address(es)\n", millis() - t0, (int)addresses.size());
+
+  for (size_t i = 0; i < addresses.size(); i++) {
+    Serial.printf("P256-Addr[%d]: %s\n", (int)i, addresses[i].c_str());
+    if (checkAdmin(&addresses[i])) {
+      Serial.printf("[T] +%lu ms admin (no RPC)\n", millis() - t0);
+      return true;
+    }
+  }
+  for (size_t i = 0; i < addresses.size(); i++) {
+    if (balanceCacheHit(addresses[i])) {
+      Serial.printf("[T] +%lu ms balance cache hit (no RPC)\n", millis() - t0);
+      return true;
+    }
+  }
+  Serial.printf("[T] stack high-water before RPC: %u bytes free\n", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+  for (size_t i = 0; i < addresses.size(); i++) {
+    unsigned long r0 = millis();
+    bool has = QueryBalance(DOOR_CONTRACT_ADDRESS, &addresses[i]);
+    Serial.printf("[T] +%lu ms RPC #%d took %lu ms -> %s\n", millis() - t0, (int)i, millis() - r0, has ? "holder" : "no token");
+    Serial.printf("[T] stack high-water after RPC: %u bytes free\n", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    if (has) {
+      balanceCacheStore(addresses[i]);
+      return true;
+    }
+  }
+  return false;
 }
 
 // ===== OTA UPDATE FUNCTIONS =====
@@ -856,22 +948,10 @@ std::string handleTCPAPI(APIReturn* apiReturn)
   
   case api_checkGarageDoorP256:
   {
+    const unsigned long t0 = millis();
     Serial.print("P256 Sig: ");
     Serial.println(apiReturn->params["sig"].c_str());
-    std::vector<std::string> addresses = recoverP256Addresses(apiReturn);
-    boolean hasToken = false;
-    for (size_t i = 0; i < addresses.size(); i++) {
-      address = addresses[i];
-      Serial.print("P256-Addr[");
-      Serial.print((int)i);
-      Serial.print("]: ");
-      Serial.println(address.c_str());
-      if (QueryBalance(DOOR_CONTRACT_ADDRESS, &address)) {
-        hasToken = true;
-        break;
-      }
-    }
-    updateChallenge();
+    boolean hasToken = checkP256Access(apiReturn, t0);
     if (hasToken)
     {
       startGarageOpen(20);
@@ -886,22 +966,10 @@ std::string handleTCPAPI(APIReturn* apiReturn)
   
   case api_checkGarageDoorP256_2:
   {
+    const unsigned long t0 = millis();
     Serial.print("P256 Sig: ");
     Serial.println(apiReturn->params["sig"].c_str());
-    std::vector<std::string> addresses = recoverP256Addresses(apiReturn);
-    boolean hasToken = false;
-    for (size_t i = 0; i < addresses.size(); i++) {
-      address = addresses[i];
-      Serial.print("P256-Addr[");
-      Serial.print((int)i);
-      Serial.print("]: ");
-      Serial.println(address.c_str());
-      if (QueryBalance(DOOR_CONTRACT_ADDRESS, &address)) {
-        hasToken = true;
-        break;
-      }
-    }
-    updateChallenge();
+    boolean hasToken = checkP256Access(apiReturn, t0);
     if (hasToken)
     {
       startGarageOpen(-1);
@@ -1502,14 +1570,22 @@ void loop()
 
   actionHandler->CheckEvents(currentMillis);
 
+  // Per-stage loop timing: anything slower than 100 ms is logged, so a stage
+  // that stalls the loop (and every incoming API call) shows up.
+  unsigned long stage = millis();
   // Maintain WiFi — reconnect on outage (no automatic portal)
   wifiConnection.maintain();
+  if (millis() - stage > 100) Serial.printf("[loop] wifi.maintain %lu ms\n", millis() - stage);
 
   // ~24h-throttled refresh of cached public RPC pair (Web3E 1.47)
+  stage = millis();
   if (web3)
     web3->maintainCachedRpcPair();
+  if (millis() - stage > 100) Serial.printf("[loop] maintainCachedRpcPair %lu ms\n", millis() - stage);
 
+  stage = millis();
   tcpConnection->checkClientAPI(&handleTCPAPI);
+  if (millis() - stage > 100) Serial.printf("[loop] checkClientAPI %lu ms\n", millis() - stage);
 
   if (revokeRequested)
   {
@@ -1534,16 +1610,70 @@ void loop()
     lastOTACheck = currentMillis;
   }
 
-  delay(100);
+  // Door is mains powered: keep the Wi-Fi radio awake. With modem sleep
+  // (Web3E sets WIFI_PS_MIN_MODEM on every connect) the router holds packets
+  // for the proxy until the next DTIM beacon, which adds whole seconds to each
+  // request. Re-assert after every (re)connect.
+#ifndef GARAGE_WIFI_PS_NONE
+#define GARAGE_WIFI_PS_NONE 1
+#endif
+#if GARAGE_WIFI_PS_NONE
+  {
+    static unsigned long lastPsCheck = 0;
+    if (currentMillis - lastPsCheck > 2000)
+    {
+      lastPsCheck = currentMillis;
+      wifi_ps_type_t ps;
+      if (WiFi.status() == WL_CONNECTED && esp_wifi_get_ps(&ps) == ESP_OK && ps != WIFI_PS_NONE)
+      {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        Serial.println("[WiFi] power save off");
+      }
+    }
+  }
+#endif
+
+  {
+    static unsigned long lastLoopStart = 0;
+    if (lastLoopStart != 0 && currentMillis - lastLoopStart > 500)
+      Serial.printf("[loop] slow iteration: %lu ms\n", currentMillis - lastLoopStart);
+    lastLoopStart = currentMillis;
+  }
+
+  // Short pause only: a request arriving from the proxy waits up to this long
+  // for the next checkClientAPI() (was 100 ms).
+  delay(20);
 }
 
 // ===== DOOR CONTROL FUNCTIONS =====
 
+// Relay pulse without blocking: close the contact now and let a hardware timer
+// release it after RELAY_PULSE_MS, independent of how busy the main loop is.
+// (A blocking delay(1500) here held back the "pass" reply and the whole TCP
+// bridge for the length of the pulse; releasing from the loop instead let a
+// slow loop iteration stretch the pulse by over a second.)
+#define RELAY_PULSE_MS 1500
+static esp_timer_handle_t s_relay1Timer = nullptr;
+
+static void relay1Release(void*)
+{
+  digitalWrite(RELAY_1, HIGH);
+  Serial.printf("[relay] released at %lu\n", millis());
+}
+
 void operateGarageDoor()
 {
+  if (!s_relay1Timer)
+  {
+    esp_timer_create_args_t args = {};
+    args.callback = &relay1Release;
+    args.name = "relay1";
+    esp_timer_create(&args, &s_relay1Timer);
+  }
+  esp_timer_stop(s_relay1Timer); // re-trigger inside a pulse restarts it
   digitalWrite(RELAY_1, LOW);
-  delay(1500);
-  digitalWrite(RELAY_1, HIGH);
+  Serial.printf("[relay] pulse at %lu\n", millis());
+  esp_timer_start_once(s_relay1Timer, (uint64_t)RELAY_PULSE_MS * 1000ULL);
 }
 
 void operateInteriorDoor()
