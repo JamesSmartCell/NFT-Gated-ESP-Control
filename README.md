@@ -107,10 +107,10 @@ pio run -e esp32dev_nodiag               # diagnostics compiled out
 pio run -e esp32dev -e esp32dev_nodiag   # both
 ```
 
-Build output (1.2.13, Web3E v1.48, ESP32-SetupPortal 0.3.0):
+Build output (1.2.17, Web3E v1.48, ESP32-SetupPortal 0.3.0):
 ```
-esp32dev         RAM 17.2% (56280 B)   Flash 72.2% (1420321 / 1966080 B)
-esp32dev_nodiag  RAM 17.2% (56272 B)   Flash 72.2% (1418625 / 1966080 B)
+esp32dev         RAM 17.5% (57208 B)   Flash 72.4% (1423789 / 1966080 B)
+esp32dev_nodiag  RAM 17.5% (57200 B)   Flash 72.3% (1422113 / 1966080 B)
 ```
 
 ### Flash
@@ -191,7 +191,7 @@ keeps 1.2.11's connect order, retry cycles and reboot-on-failure unchanged.
 | Namespace | Owner | Keys |
 |-----------|-------|------|
 | `setup_boot` | ESP32-SetupPortal (this firmware) | `stay_portal`, `boot_count`, `portal_reason` (`uint8_t`) |
-| `setup_portal` | ESP32-SetupPortal / this firmware | `diag` — 1.2.12 consent checkbox; 1.2.13 migrates it into options bit 0 (EEPROM 1349) and removes the key |
+| `setup_portal` | ESP32-SetupPortal / this firmware | `diag` — 1.2.12 consent checkbox; 1.2.13+ migrates it into options bit 0 (EEPROM 1349) and removes the key |
 | `web3e_boot` | shared with [Web3E-Setup-Firmware](https://github.com/JamesSmartCell/Web3E-Setup-Firmware) | `stay_portal`, `portal_reason` (`uint8_t`) |
 
 - On revoke the app writes `web3e_boot::stay_portal=1` (reason REVOKE) before the
