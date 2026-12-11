@@ -102,13 +102,15 @@ For devices that have never been provisioned:
 ### Build
 
 ```bash
-pio run
+pio run                                  # default env: esp32dev (diagnostics on)
+pio run -e esp32dev_nodiag               # diagnostics compiled out
+pio run -e esp32dev -e esp32dev_nodiag   # both
 ```
 
-Build output (from production firmware):
+Build output (1.2.13, Web3E v1.48, ESP32-SetupPortal 0.3.0):
 ```
-RAM:   [==        ]  16.7% (used 54840 bytes from 327680 bytes)
-Flash: [=======   ]  68.7% (used 1350239 bytes from 1966080 bytes)
+esp32dev         RAM 17.2% (56280 B)   Flash 72.2% (1420321 / 1966080 B)
+esp32dev_nodiag  RAM 17.2% (56272 B)   Flash 72.2% (1418625 / 1966080 B)
 ```
 
 ### Flash
@@ -144,21 +146,60 @@ Firmware version follows the format: `<PROJECT_ID>@<semver>+<shorthash>`
 **View current version**:
 - Serial output at boot
 - `getVersion` API command
-- Reported to SmartLayerProxy in 0x09 firmware login
+- Reported to SmartLayerProxy in 0x09 firmware login (this is part of login /
+  OTA, not diagnostics, so it is sent in every build)
 
 ## Device Revocation & Offline Reset
 
 Aligned with [Web3E-Setup-Firmware#3](https://github.com/JamesSmartCell/Web3E-Setup-Firmware/pull/3) and [SmartLayerProxy#16](https://github.com/JamesSmartCell/SmartLayerProxy/pull/16).
 
-### NVS contract (`lib/PortalBoot/` — same as setup firmware)
+### Setup portal (ESP32-SetupPortal)
+
+Since 1.2.12 the offline portal is [ESP32-SetupPortal](https://github.com/JamesSmartCell/ESP32-SetupPortal)
+(pinned by commit in `platformio.ini`), built with
+`SETUP_PORTAL_ENABLE_MULTI_NETWORK=1` and `SETUP_PORTAL_ENABLE_MQTT_FIELDS=0`.
+It replaces the Web3E 1.48 captive portal (and the build-time Web3E portal
+patch).
 
 | Item | Value |
-|------|--------|
-| Mechanism | Arduino `Preferences` / NVS (**not** EEPROM) |
-| Namespace | `web3e_boot` |
-| Key `stay_portal` | `uint8_t`: `1` = stay in portal; `0` = normal |
-| Key `boot_count` | `uint8_t`: consecutive quick-reboot counter |
-| EEPROM | **Never** touches KeyID (0–32) or WifiStore |
+|------|-------|
+| SoftAP | `ESP32-Setup-XXXX` (open) @ `http://192.168.4.1` |
+| Page | `GarageDoor Setup` — *Offline Wi-Fi reconfiguration (KeyID preserved)* |
+| Device Address | KeyID address (`setDeviceAddress`; the library never sees the key) |
+| Picker | Web3E 1.48 multi-network picker: scan + Refresh, show/hide password, hidden network, saved list with Remove, reason banner, **Done - Save & Reboot** |
+| Storage | `setup_portal_storage_web3e_eeprom_get()` — Web3E WifiStore byte format at EEPROM **33–827**, so networks saved by 1.2.11 survive the upgrade; KeyID (0–32) and RpcPairStore (828–1348) are never written |
+| Options | Firmware-supplied option checkbox 0 *"Send anonymous diagnostics (Wi-Fi connection and crash reports) to help improve this firmware"* (only when `GARAGE_ENABLE_DIAGNOSTICS=1`), stored as bit 0 of the portal options byte at EEPROM **1349** |
+| Passwords | Never echoed into the page or logged |
+
+Portal triggers and timeouts:
+
+| Reason | How it opens | Idle timeout |
+|--------|--------------|--------------|
+| Triple power-cycle | 3 quick power-on/EN resets before 10 s uptime | 5 min, paused while a phone is associated; on expiry the saved networks are tried and the portal closes only if one gets an IP |
+| Revoke | setup-firmware OTA failed after a revoke (see below) | none (`timeout_ms = 0`) — wait for **Done** |
+| Lost Wi-Fi | only a flag left by 1.2.11 at upgrade (banner text kept) | 5 min, as power-cycle |
+
+**There is no lost-Wi-Fi watchdog.** A Wi-Fi / router outage alone never opens
+the AP; the triple power-cycle is the offline reset.
+
+The station side still uses Web3E `WifiStore` + `WiFiConnection` (same EEPROM
+format), because `WiFiConnection` is what records the Wi-Fi diagnostics and it
+keeps 1.2.11's connect order, retry cycles and reboot-on-failure unchanged.
+
+### NVS contract
+
+| Namespace | Owner | Keys |
+|-----------|-------|------|
+| `setup_boot` | ESP32-SetupPortal (this firmware) | `stay_portal`, `boot_count`, `portal_reason` (`uint8_t`) |
+| `setup_portal` | ESP32-SetupPortal / this firmware | `diag` — 1.2.12 consent checkbox; 1.2.13 migrates it into options bit 0 (EEPROM 1349) and removes the key |
+| `web3e_boot` | shared with [Web3E-Setup-Firmware](https://github.com/JamesSmartCell/Web3E-Setup-Firmware) | `stay_portal`, `portal_reason` (`uint8_t`) |
+
+- On revoke the app writes `web3e_boot::stay_portal=1` (reason REVOKE) before the
+  setup OTA, exactly as 1.2.11 did; the setup firmware reads and clears it.
+- At boot, a `web3e_boot::stay_portal=1` (setup OTA failed, or left by 1.2.11) is
+  handed to `setup_boot` with its reason and the legacy copy is cleared, so it
+  is honoured once.
+- No EEPROM is touched by any of this.
 
 ### Revoke notice (`updateReady` extension)
 
@@ -181,12 +222,30 @@ Same TCP transport as OTA notify (opcode `0x04`, method `updateReady`).
 
 | Constant | Value |
 |----------|-------|
-| `PORTAL_BOOT_TRIPLE_THRESHOLD` | `3` |
-| `PORTAL_BOOT_STABLE_MS` | `10000` (10 s) |
+| Threshold | `3` power-on / EN resets |
+| Stable window | `10000` ms (counter cleared after 10 s uptime) |
 
-On the 3rd quick reboot before the stable window, the app sets `stay_portal=1` and opens an **embedded** captive portal (same UX as setup: `ESP32-Setup-XXXX` @ `192.168.4.1`). KeyID and WifiStore are preserved. After **Done**, `stay_portal` is cleared and the device reboots into normal operation (no setup-firmware download — may be offline).
+On the 3rd quick reboot before the stable window, the library sets `stay_portal=1` (NVS `setup_boot`) and the app opens the embedded setup portal (see above). KeyID and WifiStore are preserved. After **Done**, `stay_portal` is cleared and the device reboots into normal operation (no setup-firmware download — may be offline).
 
 **Wi-Fi / router outage alone never opens the AP** — existing reconnect/restart behaviour is kept.
+
+## Diagnostics (`GARAGE_ENABLE_DIAGNOSTICS`)
+
+Default **1**. Set `-DGARAGE_ENABLE_DIAGNOSTICS=0` (env `esp32dev_nodiag`) to
+remove diagnostics completely:
+
+| | `=1` (esp32dev) | `=0` (esp32dev_nodiag) |
+|-|-----------------|------------------------|
+| Wi-Fi diagnostics frame to SmartLayerProxy (opcode `0x0A`, once per boot after login) | sent, unless the portal consent box was unticked | never sent (TcpBridge gets no diagnostics source) |
+| Portal "send diagnostics" checkbox (option 0, EEPROM 1349 bit 0) | shown (ticked by default) | not supplied, so not shown |
+| Collection (Web3E `WiFiDiagnostics`, NVS `wifidiag`) | on | compiled out with a Web3E that has `WEB3E_ENABLE_DIAGNOSTICS` (AlphaWallet/Web3E `feature/diagnostics-flag`); still recorded locally (never sent) on Web3E v1.48 |
+| OTA, door control, revoke, `getVersion`, 0x09 version login | unchanged | unchanged |
+
+`src/web3e_flags.h` is force-included into every source file (sketch and
+libraries), so the single `GARAGE_ENABLE_DIAGNOSTICS` switch also sets
+`WEB3E_ENABLE_DIAGNOSTICS=0`; setting it to 1 while diagnostics are off is a
+build error. The portal option checkbox is simply not supplied when
+`GARAGE_ENABLE_DIAGNOSTICS=0`.
 
 ### Task watchdog
 
@@ -352,6 +411,13 @@ The device implements **strict semver comparison** with safety features:
 
 ## Dependencies
 
+### ESP32-SetupPortal (pinned to commit `6c7e85d`, v0.3.0 branch `feature/option-checkboxes`)
+
+- **Source**: https://github.com/JamesSmartCell/ESP32-SetupPortal
+- **Pin**: `#6c7e85d` (`feature/option-checkboxes`, firmware-supplied option checkboxes). Not on GitHub until that branch is pushed — push it before building this branch from `lib_deps`.
+- **Flags**: `SETUP_PORTAL_ENABLE_MULTI_NETWORK=1`, `SETUP_PORTAL_ENABLE_MQTT_FIELDS=0`
+- Offline setup portal, triple power-cycle counter, Web3E WifiStore EEPROM backend
+
 ### Web3E (Pinned to GitHub tag v1.48)
 
 - **Source**: https://github.com/AlphaWallet/Web3E
@@ -362,9 +428,9 @@ The device implements **strict semver comparison** with safety features:
 - `WifiStore`, `WiFiDiagnostics`, TcpBridge 0x09 version login, startup watchdog
 - Cached public RPC pair (`useCachedRpcPair` / EEPROM offset 828+) for NFT `balanceOf` JSON-RPC
 - Default `WEB3E_EEPROM_SIZE` = 2048
-- Portal power-cycle detection (`PortalBoot::checkAndHandlePowerCycle`)
-- Opt-in lost-WiFi watchdog (disabled by default, `setLostWifiTimeout(minutes)` to enable)
-- Portal device address display (`run(timeoutMs, deviceAddress)`)
+- (Web3E's own captive portal / `Web3EWifiPortal` is no longer used by this firmware)
+- `build_flags` force-include `src/web3e_flags.h`; `patches/web3e/apply_web3e_patches.py`
+  still patches TcpBridge for bridge-outage resilience (the portal patch is gone)
 
 **Declared in platformio.ini**:
 ```ini
@@ -400,6 +466,10 @@ Configured in `platformio.ini`:
 
 - **`PROJECT_ID`**: Firmware project identifier (default: `"garagedoor"`)
 - **`PROXY_BASE_URL`**: SmartLayerProxy base URL (default: `"https://scriptproxy.percolate.one"`)
+- **`APP_NAME`**: Portal page title (default: `"GarageDoor"`)
+- **`AP_SSID_PREFIX`**: Portal SoftAP prefix (default: `"ESP32-Setup"`)
+- **`SETUP_PORTAL_ENABLE_MULTI_NETWORK=1`** / **`SETUP_PORTAL_ENABLE_MQTT_FIELDS=0`**: ESP32-SetupPortal features
+- **`GARAGE_ENABLE_DIAGNOSTICS`**: `1` (esp32dev) / `0` (esp32dev_nodiag) — see [Diagnostics](#diagnostics-garage_enable_diagnostics)
 - **`WEB3E_RELEASE`**: (via `web3e_flags.h`) Strips Web3E debug logging
 
 ## API Commands
@@ -470,7 +540,7 @@ Admin addresses configured in `secrets.h` bypass NFT checks for all door operati
 ### Wi-Fi Connection Management
 - **Multi-network support**: WifiStore stores up to 8 networks
 - **Watchdog**: Web3E `WiFiConnection` handles automatic reconnection
-- **Diagnostics**: Connection quality metrics reported to proxy (opcode 0x0A)
+- **Diagnostics**: Connection quality metrics reported to proxy (opcode 0x0A) when `GARAGE_ENABLE_DIAGNOSTICS=1` and the portal consent box is ticked
 
 ### EEPROM Layout (Web3E 1.47)
 
@@ -478,10 +548,12 @@ Admin addresses configured in `secrets.h` bypass NFT checks for all door operati
 |--------|-------|----------|
 | KeyID | 0–32 | Device identity key (**never touched** by this firmware beyond KeyID) |
 | WifiStore | 33–827 | Wi-Fi credentials (magic/version/networks/CRC) |
-| RpcPairStore | 828+ | Cached public RPC URL pair (Web3E `useCachedRpcPair`) |
+| RpcPairStore | 828–1348 | Cached public RPC URL pair (Web3E `useCachedRpcPair`), 521 bytes reserved |
+| Portal options | 1349 | ESP32-SetupPortal option checkboxes, one byte (bit 0 = diagnostics consent). Valid only when WifiStore is valid |
+| Free | 1350–2047 | unused |
 | Total | `WEB3E_EEPROM_SIZE` **2048** | Shared NVS blob size |
 
-GarageDoor only writes WifiStore (migration / captive portal) and never stores anything in the RpcPairStore region. PortalBoot uses NVS namespace `web3e_boot`, not EEPROM.
+GarageDoor writes WifiStore (secrets migration / setup portal) and, via the setup portal, the options byte at 1349; it never writes the RpcPairStore region (Web3E maintains that itself). The setup portal writes the WifiStore region in place through the Arduino `EEPROM` library (same byte format as Web3E 1.48); KeyID is opened first, so the portal reuses the already-open 2048-byte image. Boot / portal flags live in NVS (`setup_boot`, `web3e_boot`), not EEPROM.
 
 **Critical**: All components use the same `WEB3E_EEPROM_SIZE` when calling `EEPROM.begin()`. On arduino-esp32 3.x, a smaller size **truncates** the NVS blob.
 
@@ -526,11 +598,12 @@ NFT-Gated-ESP-Control/
 │   ├── main.cpp              # Main firmware (Wi-Fi, OTA, door control)
 │   ├── ActionHandler.{cpp,h} # Scheduled action queue
 │   ├── P256Crypto.{cpp,h}    # P-256 signature recovery
-│   ├── web3e_flags.h         # Web3E build flags
+│   ├── web3e_flags.h         # Build switches (WEB3E_RELEASE, diagnostics), force-included
 │   ├── secrets.h.example     # Template for secrets
 │   └── secrets.h             # Actual secrets (gitignored)
 ├── platformio.ini            # PlatformIO config (board, libs, flags)
 ├── git_version.py            # Build script: inject git hash
+├── patches/web3e/            # Build script: TcpBridge resilience patch for Web3E
 ├── min_spiffs.csv            # Partition table (4MB, dual OTA, minimal SPIFFS) - DEFAULT
 ├── wrover_ota.csv            # Partition table (4MB, dual OTA) - not used by esp32dev
 ├── wrover_ota_16mb.csv       # Partition table (16MB, dual OTA) - not used by esp32dev
@@ -545,7 +618,7 @@ NFT-Gated-ESP-Control/
 
 ### Testing
 
-1. **Build**: `pio run` (must succeed with zero errors)
+1. **Build**: `pio run -e esp32dev -e esp32dev_nodiag` (must succeed with zero errors)
 2. **Flash**: `pio run --target upload`
 3. **Monitor**: `pio run --target monitor`
 4. **Verify**:

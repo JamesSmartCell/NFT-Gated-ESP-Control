@@ -24,12 +24,18 @@
 #include <TcpBridge.h>
 #include <WiFiConnection.h>
 #include <WifiStore.h>
+#if GARAGE_ENABLE_DIAGNOSTICS
 #include <WiFiDiagnostics.h>
+#endif
 #include <ArduinoJson.h>
 #include <Preferences.h>
 
-#define WEB3E_WIFI_PORTAL
-#include <Web3EWifiPortal.h>
+// Offline Wi-Fi setup portal (triple power-cycle / revoke).
+// Built with SETUP_PORTAL_ENABLE_MULTI_NETWORK=1 (platformio.ini).
+#include <esp32_setup_portal.hpp>
+#if !SETUP_PORTAL_ENABLE_MULTI_NETWORK
+#error "GarageDoor needs -DSETUP_PORTAL_ENABLE_MULTI_NETWORK=1 (Web3E WifiStore EEPROM backend)"
+#endif
 
 #include <functional>
 #include <string>
@@ -48,7 +54,7 @@
 // ===== FIRMWARE VERSION =====
 // Format: <PROJECT_ID>@<semver>+<shorthash>
 // Example: garagedoor@1.2.0+ab12cd3
-#define FIRMWARE_SEMVER "1.2.16"
+#define FIRMWARE_SEMVER "1.2.17"
 
 // GIT_SHORT_HASH is injected by git_version.py at build time
 #ifndef GIT_SHORT_HASH
@@ -67,6 +73,14 @@
 #define PROXY_BASE_URL "https://scriptproxy.percolate.one"
 #endif
 
+#ifndef APP_NAME
+#define APP_NAME "GarageDoor"
+#endif
+
+#ifndef AP_SSID_PREFIX
+#define AP_SSID_PREFIX "ESP32-Setup"
+#endif
+
 // ===== HARDWARE PINS =====
 #define RELAY_1 21
 #define RELAY_2 22
@@ -78,8 +92,15 @@
 // ===== OFFLINE PORTAL TIMEOUT =====
 // When stay_portal was set by triple power-cycle (not revoke), exit the captive
 // portal after this idle period if a saved WifiStore network can obtain an IP.
-// Revoke keeps stay_portal until the user presses Done (timeoutMs = 0).
-#define PORTAL_OFFLINE_TIMEOUT_MS (5UL * 60UL * 1000UL)
+// The idle timer pauses while a phone is associated with the SoftAP.
+// Revoke keeps stay_portal until the user presses Done (timeout_ms = 0).
+#define PORTAL_OFFLINE_TIMEOUT_MS SETUP_PORTAL_DEFAULT_TIMEOUT_MS  // 5 minutes
+#define PORTAL_SUBTITLE "Offline Wi-Fi reconfiguration (KeyID preserved)"
+
+// Legacy Web3E 1.48 boot-control NVS namespace. Web3E-Setup-Firmware still
+// reads web3e_boot::stay_portal, so the revoke path keeps writing it before the
+// setup OTA; a flag left there by 1.2.11 is migrated once at boot.
+#define LEGACY_BOOT_NVS_NAMESPACE "web3e_boot"
 
 // ===== API ROUTES =====
 enum APIRoutes
@@ -105,7 +126,7 @@ UniversalNode* uninode;
 TcpBridge* tcpConnection;
 WifiStore wifiStore;
 WiFiConnection wifiConnection;
-Web3EWifiPortal wifiPortal;
+Esp32SetupPortal setupPortal;
 
 // Store WiFi networks for reconnect (Bug #1 fix)
 static WiFiCredentials savedWifiNetworks[MAX_WIFI_NETWORKS + 1];
@@ -150,8 +171,12 @@ void armMainLoopWatchdog();
 bool validateAndQueueRevoke(APIReturn* apiReturn);
 bool installSetupFirmwareFromNotice();
 void runOfflinePortalAndReboot();
-bool tryConnectSavedWifiStore();
-bool clearStayPortalFlag();
+static void migrateLegacyStayPortal();
+static bool writeLegacyStayPortal(uint8_t stay, uint8_t reason);
+static const char* portalReasonName(setup_portal_reason_t reason);
+#if GARAGE_ENABLE_DIAGNOSTICS
+static bool diagnosticsConsented();
+#endif
 static string normalizeAddress(const string& addr);
 static bool parseRevokeMessage(const string& message, string& project, string& device,
                                string& sha256, string& nonce);
@@ -1143,8 +1168,13 @@ bool installSetupFirmwareFromNotice()
 {
   Serial.println("[Revoke] Installing setup firmware...");
 
-  // App MUST set stay_portal=1 before OTA-installing setup (Web3E-Setup-Firmware#3)
-  if (wifiPortal.requestPortal(PORTAL_REASON_REVOKE))
+  // App MUST set stay_portal=1 before OTA-installing setup (Web3E-Setup-Firmware#3).
+  // Written to the shared web3e_boot namespace only: the setup firmware reads
+  // and clears it on Done. If the setup OTA fails and this app reboots instead,
+  // migrateLegacyStayPortal() hands it to the library portal (revoke, no timeout).
+  // (Writing setup_boot here too would re-open the app portal after the setup
+  // firmware has already re-provisioned and reinstalled the app.)
+  if (writeLegacyStayPortal(1, (uint8_t)SETUP_PORTAL_REASON_REVOKE))
   {
     Serial.println("[Revoke] stay_portal=1 written (NVS web3e_boot, reason=REVOKE)");
   }
@@ -1247,140 +1277,206 @@ void armMainLoopWatchdog()
     Serial.println("[WDT] Main loop task watchdog armed (30s)");
 }
 
-bool clearStayPortalFlag()
+static const char* portalReasonName(setup_portal_reason_t reason)
 {
-  // Same NVS contract as PortalBoot / Web3EWifiPortal (namespace web3e_boot).
-  // Web3EWifiPortal does not expose clearStayInPortal(); Done clears it inside the portal.
+  switch (reason)
+  {
+    case SETUP_PORTAL_REASON_REVOKE: return "revoke";
+    case SETUP_PORTAL_REASON_POWER_CYCLE: return "triple power-cycle";
+    case SETUP_PORTAL_REASON_LOST_WIFI: return "lost WiFi";
+    default: return "unspecified";
+  }
+}
+
+static bool writeLegacyStayPortal(uint8_t stay, uint8_t reason)
+{
+  // Same keys as Web3E 1.48 PortalBoot / Web3E-Setup-Firmware (uint8_t each).
   Preferences prefs;
-  if (!prefs.begin("web3e_boot", false))
+  if (!prefs.begin(LEGACY_BOOT_NVS_NAMESPACE, false))
   {
-    Serial.println("[Portal] ERROR: NVS begin failed while clearing stay_portal");
+    Serial.println("[Portal] ERROR: NVS begin failed for web3e_boot");
     return false;
   }
-  size_t written = prefs.putUChar("stay_portal", 0);
-  uint8_t readBack = prefs.getUChar("stay_portal", 0xFF);
+  prefs.putUChar("stay_portal", stay);
+  prefs.putUChar("portal_reason", reason);
+  bool ok = prefs.getUChar("stay_portal", 0xFF) == stay &&
+            prefs.getUChar("portal_reason", 0xFF) == reason;
   prefs.end();
-  if (readBack != 0)
+  if (!ok)
+    Serial.println("[Portal] ERROR: web3e_boot write verify failed");
+  return ok;
+}
+
+/**
+ * Hand a web3e_boot stay_portal flag to the library (NVS setup_boot), with its
+ * reason, then clear the legacy copy so it is honoured once. Sources:
+ *  - revoke whose setup-firmware OTA failed (installSetupFirmwareFromNotice),
+ *  - a flag left by 1.2.11 (Web3E portal) at upgrade time (revoke / power-cycle
+ *    / lost-WiFi).
+ * The legacy boot_count is not carried over (power-cycle counter restarts at 0).
+ */
+static void migrateLegacyStayPortal()
+{
+  Preferences prefs;
+  if (!prefs.begin(LEGACY_BOOT_NVS_NAMESPACE, true))
+    return;  // namespace absent — nothing to migrate
+  uint8_t stay = prefs.getUChar("stay_portal", 0);
+  uint8_t reason = prefs.getUChar("portal_reason", SETUP_PORTAL_REASON_NONE);
+  prefs.end();
+  if (stay == 0)
+    return;
+
+  setup_portal_reason_t r = (setup_portal_reason_t)reason;
+  if (r != SETUP_PORTAL_REASON_REVOKE && r != SETUP_PORTAL_REASON_POWER_CYCLE &&
+      r != SETUP_PORTAL_REASON_LOST_WIFI)
+    r = SETUP_PORTAL_REASON_POWER_CYCLE;  // Web3E banner default
+
+  Serial.printf("[Portal] Migrating legacy web3e_boot stay_portal (reason: %s)\n",
+                portalReasonName(r));
+  if (!setupPortal.requestNextBoot(r))
   {
-    Serial.printf("[Portal] ERROR: stay_portal clear failed (written=%u read=%u)\n",
-                  (unsigned)written, (unsigned)readBack);
-    return false;
+    Serial.println("[Portal] WARNING: setup_boot write failed — legacy flag kept");
+    return;
   }
-  Serial.println("[Portal] stay_portal cleared (idle timeout + saved Wi-Fi OK)");
+  writeLegacyStayPortal(0, SETUP_PORTAL_REASON_NONE);
+}
+
+#if GARAGE_ENABLE_DIAGNOSTICS
+/**
+ * Option 0 of the setup portal's firmware-supplied option checkboxes:
+ * "send diagnostics" (default ticked = previous behaviour). Stored as bit 0 of
+ * the portal options byte at EEPROM 1349 (after KeyID 0-32, WifiStore 33-827
+ * and Web3E RpcPairStore 828-1348).
+ */
+static const char* PORTAL_OPT_DIAG_LABEL =
+    "Send anonymous diagnostics (Wi-Fi connection and crash reports) to help improve this firmware";
+
+/* 1.2.12 stored the consent as NVS u8 "diag" in namespace "setup_portal"
+ * (ESP32-SetupPortal 0.2.0 built-in field). Migrate it into bit 0 once. */
+static const char* LEGACY_CONSENT_NVS_NAMESPACE = "setup_portal";
+static const char* LEGACY_CONSENT_NVS_KEY = "diag";
+
+static bool legacyDiagConsent(bool* present)
+{
+  *present = false;
+  Preferences prefs;
+  if (!prefs.begin(LEGACY_CONSENT_NVS_NAMESPACE, true))
+    return true;  // namespace absent
+  if (prefs.isKey(LEGACY_CONSENT_NVS_KEY))
+  {
+    *present = true;
+    bool on = prefs.getUChar(LEGACY_CONSENT_NVS_KEY, 1) != 0;
+    prefs.end();
+    return on;
+  }
+  prefs.end();
   return true;
 }
 
-bool tryConnectSavedWifiStore()
+static void clearLegacyDiagConsent()
 {
-  // Probe WifiStore networks only (never secrets.h fallback here — portal path
-  // must not invent credentials). Verify STA obtains an IP.
-  WifiStore store;
-  if (!store.begin())
-  {
-    Serial.println("[Portal] WifiStore begin failed during timeout probe");
-    return false;
-  }
-  if (!store.isValid())
-  {
-    Serial.println("[Portal] WifiStore empty/invalid — cannot leave portal on timeout");
-    return false;
-  }
-
-  WifiCredential creds[MAX_WIFI_NETWORKS];
-  int count = store.readNetworks(creds, MAX_WIFI_NETWORKS);
-  if (count <= 0)
-  {
-    Serial.println("[Portal] No saved networks — staying in portal");
-    return false;
-  }
-
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true, false);
-  delay(100);
-
-  const uint32_t perNetworkMs = 15000;
-  for (int i = 0; i < count; i++)
-  {
-    Serial.printf("[Portal] Timeout probe: trying SSID '%s'\n", creds[i].ssid);
-    WiFi.begin(creds[i].ssid, creds[i].password);
-    unsigned long start = millis();
-    while (millis() - start < perNetworkMs)
-    {
-      if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0))
-      {
-        Serial.printf("[Portal] Saved Wi-Fi OK: %s IP=%s\n",
-                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
-        return true;
-      }
-      delay(200);
-    }
-    WiFi.disconnect(true, false);
-    delay(100);
-  }
-
-  Serial.println("[Portal] No saved network obtained an IP");
-  WiFi.mode(WIFI_OFF);
-  return false;
+  Preferences prefs;
+  if (!prefs.begin(LEGACY_CONSENT_NVS_NAMESPACE, false))
+    return;
+  if (prefs.isKey(LEGACY_CONSENT_NVS_KEY))
+    prefs.remove(LEGACY_CONSENT_NVS_KEY);
+  prefs.end();
 }
+
+/**
+ * Effective diagnostics consent:
+ * - options byte stored (WifiStore valid) → bit 0; a leftover 1.2.12 NVS value
+ *   is folded into bit 0 once and then removed;
+ * - options byte not stored yet, 1.2.12 NVS value present → that value;
+ * - otherwise → ticked (default).
+ */
+static bool diagnosticsConsented()
+{
+  setup_portal_storage_t* storage = setup_portal_storage_web3e_eeprom_get();
+  uint8_t bits = 0;
+  bool valid = false;
+  (void)setup_portal_get_options(storage, &bits, &valid);
+
+  bool legacyPresent = false;
+  bool legacyOn = legacyDiagConsent(&legacyPresent);
+
+  if (valid)
+  {
+    bool on = (bits & setup_portal_option_mask(0)) != 0;
+    if (legacyPresent)
+    {
+      uint8_t merged = legacyOn ? (uint8_t)(bits | 0x01) : (uint8_t)(bits & ~0x01);
+      if (merged == bits || setup_portal_set_options(storage, merged) == ESP_OK)
+      {
+        clearLegacyDiagConsent();
+        Serial.printf("[Diag] Migrated 1.2.12 diagnostics consent (%s) to options bit 0\n",
+                      legacyOn ? "on" : "off");
+      }
+      on = legacyOn;
+    }
+    return on;
+  }
+  return legacyPresent ? legacyOn : true;
+}
+#endif
 
 void runOfflinePortalAndReboot()
 {
-  Serial.println("[Portal] Offline reset / stay_portal — opening Web3E captive portal");
+  Serial.println("[Portal] Offline reset / stay_portal — opening setup portal");
   Serial.println("[Portal] KeyID + WifiStore preserved; AP opened only for this path");
 
-  // KeyID before any WifiStore begin (EEPROM size contract)
+  // KeyID before any WifiStore access (EEPROM.begin(WEB3E_EEPROM_SIZE) contract;
+  // the portal's EEPROM backend reuses the already-open 2048-byte image).
   if (!web3)
     web3 = new Web3(BASE_SEPOLIA_ID);
   if (!keyID)
     keyID = new KeyID(web3);
 
-  string deviceAddr = keyID->getAddress();
-  PortalReason reason = wifiPortal.getPortalReason();
+  // Must outlive setupPortal.run() (the library keeps the pointer, not a copy).
+  static string deviceAddr;
+  deviceAddr = keyID->getAddress();
+  setupPortal.setDeviceAddress(deviceAddr.c_str());
+
+  setup_portal_reason_t reason = setupPortal.reason();
 
   // Revoke must keep stay_portal until Done — no idle timeout escape.
   // Power-cycle / lost-WiFi may time out if saved Wi-Fi still works.
-  const bool allowIdleTimeout =
-      (reason == PORTAL_REASON_POWER_CYCLE || reason == PORTAL_REASON_LOST_WIFI ||
-       reason == PORTAL_REASON_NONE);
+  const bool allowIdleTimeout = (reason != SETUP_PORTAL_REASON_REVOKE);
 
-  for (;;)
-  {
-    uint32_t timeoutMs = allowIdleTimeout ? PORTAL_OFFLINE_TIMEOUT_MS : 0;
-    if (timeoutMs > 0)
-      Serial.printf("[Portal] Idle timeout armed: %lu ms (no AP clients)\n",
-                    (unsigned long)timeoutMs);
-    else
-      Serial.println("[Portal] No idle timeout (revoke / wait for Done)");
+  setup_portal_config_t cfg;
+  setup_portal_config_init(&cfg);
+  cfg.app_name = APP_NAME;
+  cfg.ap_ssid_prefix = AP_SSID_PREFIX;
+  cfg.subtitle = PORTAL_SUBTITLE;
+  cfg.reason = (reason == SETUP_PORTAL_REASON_NONE) ? SETUP_PORTAL_REASON_POWER_CYCLE : reason;
+  cfg.storage = setup_portal_storage_web3e_eeprom_get();  // EEPROM 33-827, Web3E format
+  cfg.timeout_ms = allowIdleTimeout ? PORTAL_OFFLINE_TIMEOUT_MS : 0;
+  cfg.restart_on_done = true;
+#if GARAGE_ENABLE_DIAGNOSTICS
+  // Firmware-supplied option checkbox 0 = diagnostics consent (bit 0 of EEPROM 1349).
+  static setup_portal_option_t options[1];
+  options[0].label = PORTAL_OPT_DIAG_LABEL;
+  options[0].default_checked = diagnosticsConsented();  // stored bit, migrated 1.2.12 value, or ticked
+  cfg.options = options;
+  cfg.option_count = 1;
+#endif
 
-    bool saved = wifiPortal.run(timeoutMs, deviceAddr.c_str());
+  if (cfg.timeout_ms > 0)
+    Serial.printf("[Portal] Idle timeout armed: %lu ms (paused while AP clients connected)\n",
+                  (unsigned long)cfg.timeout_ms);
+  else
+    Serial.println("[Portal] No idle timeout (revoke / wait for Done)");
 
-    // Done clears stay_portal inside CaptivePortal; timeout leaves it set.
-    if (saved || !wifiPortal.shouldOpenPortal())
-    {
-      Serial.printf("[Portal] Exiting portal (saved=%d) — rebooting to normal operation\n",
-                    saved ? 1 : 0);
-      delay(500);
-      ESP.restart();
-    }
-
-    // Timed out with stay_portal still set — try saved WifiStore network(s).
-    Serial.println("[Portal] Portal idle timeout — probing saved Wi-Fi");
-    if (tryConnectSavedWifiStore())
-    {
-      if (clearStayPortalFlag())
-      {
-        Serial.println("[Portal] Restarting into normal operation with saved Wi-Fi");
-        WiFi.disconnect(true);
-        WiFi.mode(WIFI_OFF);
-        delay(500);
-        ESP.restart();
-      }
-    }
-
-    Serial.println("[Portal] Saved Wi-Fi unavailable — re-opening portal for another idle window");
-    delay(500);
-  }
+  // Blocks. Done → saves, clears stay_portal and restarts inside the library.
+  // Idle timeout → probes saved networks; only when one gets an IP does it
+  // clear stay_portal and return; otherwise the portal re-arms and stays open.
+  esp_err_t err = setupPortal.run(cfg);
+  Serial.printf("[Portal] Exiting portal (%s) — rebooting to normal operation\n",
+                esp_err_to_name(err));
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(500);
+  ESP.restart();
 }
 
 
@@ -1394,27 +1490,21 @@ void setup()
   Serial.printf("Firmware: %s\n", FW_VERSION);
   Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
 
-  // Web3E WiFi Portal module (NVS namespace web3e_boot)
-  // Handles: triple power-cycle, lost-WiFi watchdog, revoke API
-  if (!wifiPortal.begin())
+  // ESP32-SetupPortal boot control (NVS namespace setup_boot).
+  // Handles: triple power-cycle counter (cleared after 10 s uptime) and the
+  // revoke request. There is deliberately NO lost-WiFi watchdog.
+  const bool setupPortalReady = setupPortal.begin();
+  if (!setupPortalReady)
   {
     Serial.println("[Portal] WARNING: Portal init failed — continuing without portal support");
   }
   else
   {
-    bool forcePortal = wifiPortal.shouldOpenPortal();
-    if (forcePortal)
+    migrateLegacyStayPortal();
+    if (setupPortal.shouldOpen())
     {
-      PortalReason reason = wifiPortal.getPortalReason();
-      const char* reasonStr = "unknown";
-      switch (reason)
-      {
-        case PORTAL_REASON_REVOKE: reasonStr = "revoke"; break;
-        case PORTAL_REASON_POWER_CYCLE: reasonStr = "triple power-cycle"; break;
-        case PORTAL_REASON_LOST_WIFI: reasonStr = "lost WiFi"; break;
-        default: reasonStr = "unspecified"; break;
-      }
-      Serial.printf("[Portal] stay_portal active (reason: %s)\n", reasonStr);
+      Serial.printf("[Portal] stay_portal active (reason: %s)\n",
+                    portalReasonName(setupPortal.reason()));
       runOfflinePortalAndReboot();
       return; // not reached
     }
@@ -1548,7 +1638,14 @@ void setup()
   // ===== TCP BRIDGE SETUP =====
   tcpConnection = new TcpBridge();
   tcpConnection->setFirmwareVersion(FW_VERSION);
-  tcpConnection->setWiFiDiagnostics(wifiConnection.getDiagnostics());
+#if GARAGE_ENABLE_DIAGNOSTICS
+  // Wi-Fi diagnostics → SmartLayerProxy (opcode 0x0A, once per boot after login),
+  // unless the user unticked "send diagnostics" in the setup portal.
+  if (diagnosticsConsented())
+    tcpConnection->setWiFiDiagnostics(wifiConnection.getDiagnostics());
+  else
+    Serial.println("[Diag] Diagnostics consent off — not sending Wi-Fi diagnostics");
+#endif
   tcpConnection->setKey(keyID, web3);
   tcpConnection->startConnection();
 
