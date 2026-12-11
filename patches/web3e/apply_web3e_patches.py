@@ -1,5 +1,9 @@
 """
-Apply GarageDoor resilience patches to the Web3E libdep in-place.
+Apply GarageDoor TcpBridge resilience patches to the Web3E libdep in-place.
+
+The Web3E captive-portal idle-timeout patch was removed in 1.2.12: the door
+now uses ESP32-SetupPortal, whose idle timer already pauses while a station
+is associated with the SoftAP.
 
 Idempotent: each hunk is guarded by a GARAGEDOOR_PATCH marker.
 Runs as a PlatformIO pre-script after ensuring the Web3E package is installed.
@@ -53,38 +57,6 @@ def _replace_once(path: Path, old: str, new: str, label: str) -> None:
         )
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
     print(f"[patch_web3e] applied {path.name}: {label}")
-
-
-def patch_captive_portal(root: Path) -> None:
-    path = root / "src" / "portal" / "CaptivePortal.cpp"
-    old = """    if (timeoutMs > 0)
-    {
-      unsigned long elapsed = millis() - startMs;
-      if (elapsed >= timeoutMs)
-      {
-        timedOut = true;
-        WEB3E_PRINTLN("[Portal] Timeout reached - exiting portal");
-      }
-    }"""
-    new = """    // GARAGEDOOR_PATCH portal-idle-timeout: do not time out while a station is
-    // associated with the softAP (user mid-provisioning). Only idle time counts.
-    if (timeoutMs > 0)
-    {
-      if (apHasConnectedClients())
-      {
-        startMs = millis();
-      }
-      else
-      {
-        unsigned long elapsed = millis() - startMs;
-        if (elapsed >= timeoutMs)
-        {
-          timedOut = true;
-          WEB3E_PRINTLN("[Portal] Idle timeout reached - exiting portal");
-        }
-      }
-    }"""
-    _replace_once(path, old, new, "portal-idle-timeout")
 
 
 def patch_tcp_bridge_h(root: Path) -> None:
@@ -394,7 +366,6 @@ string Web3::Web3ClientVersion() {"""
 def main():
     root = _ensure_web3e_installed()
     print(f"[patch_web3e] Web3E root: {root}")
-    patch_captive_portal(root)
     patch_tcp_bridge_h(root)
     patch_tcp_bridge_cpp(root)
     patch_web3_rpc_refresh_backoff(root)
